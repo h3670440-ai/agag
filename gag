@@ -13,7 +13,7 @@ local function verify()
     local key = CFG['General']['Key'] or ""
     local hwid = RbxAnalyticsService:GetClientId()
     
-    local apiUrl = "discordbot-production-5e15.up.railway.app" 
+    local apiUrl = "https://worker-production-31dc.up.railway.app" 
     
     if key == "YOUR_KEY_HERE" or key == "" then
         LocalPlayer:Kick("Vanity | Please set your key in vanityconfig.lua")
@@ -260,6 +260,21 @@ local function clIsKnocked(char)
     return false
 end
 
+local function isLocalPlayerAlive()
+    local char = LocalPlayer.Character
+    if not char then return false end
+    local hum = char:FindFirstChildOfClass("Humanoid")
+    if not hum or hum.Health <= 0 then return false end
+    local s = hum:GetState()
+    if s == Enum.HumanoidStateType.Dead or s == Enum.HumanoidStateType.Physics or s == Enum.HumanoidStateType.Ragdoll then return false end
+    local be = char:FindFirstChild("BodyEffects")
+    if be then
+        local k = be:FindFirstChild("K.O")
+        if k and k.Value then return false end
+    end
+    return true
+end
+
 local function isPlayerGrabbed(player)
     if not Checks['Grabbed'] then return false end
     if not player.Character then return false end
@@ -290,7 +305,11 @@ local function canSeeTarget(part)
     if not Checks['Visible'] then return true end
     if not part or not part.Parent then return false end
     local char = part.Parent
-    rayParams.FilterDescendantsInstances = { LocalPlayer.Character, char }
+    local filter = { char }
+    if LocalPlayer.Character then
+        table.insert(filter, LocalPlayer.Character)
+    end
+    rayParams.FilterDescendantsInstances = filter
     local origin = Camera.CFrame.Position
     local result = workspace:Raycast(origin, part.Position - origin, rayParams)
     return result == nil or result.Instance:IsDescendantOf(char)
@@ -373,7 +392,7 @@ local function getClosestBodyPart(character)
 end
 
 local function clFindClosest()
-    if isChatFocused() then return nil end
+    if isChatFocused() or not isLocalPlayerAlive() then return nil end
     local mp       = UserInputService:GetMouseLocation()
     local fovCfg   = CL_C['FOV'] or {}
     local fovLimit = (fovCfg['Enabled'] and fovCfg['Size']) or math.huge
@@ -501,6 +520,7 @@ RunService.RenderStepped:Connect(function()
 end)
 
 --  INFINITE RANGE
+local lastGCSearch = 0
 RunService.RenderStepped:Connect(function()
     if isShutdown or not IR_C or not IR_C['Enabled'] then return end
     local char = LocalPlayer.Character
@@ -508,12 +528,16 @@ RunService.RenderStepped:Connect(function()
     if not tool then return end
     
     local range = IR_C['Range'] or 900000000
-    local props = {'Range','MaxRange','FireRange','Distance','MaxDistance','BulletRange'}
+    local props = {
+        'Range', 'MaxRange', 'FireRange', 'Distance', 'MaxDistance', 
+        'BulletRange', 'BulletDistance', 'ShootDistance', 'RangeMax', 
+        'Max_Range', 'WeaponRange', 'GunRange'
+    }
     
     local function setRange(obj)
         for _, v in ipairs(obj:GetChildren()) do
             for _, p in ipairs(props) do
-                if v.Name == p then
+                if v.Name:lower() == p:lower() then
                     if v:IsA('NumberValue') or v:IsA('IntValue') then
                         v.Value = range
                     end
@@ -523,7 +547,7 @@ RunService.RenderStepped:Connect(function()
         end
         -- Attributes support
         for _, p in ipairs(props) do
-            if obj:GetAttribute(p) then
+            if obj:GetAttribute(p) ~= nil then
                 obj:SetAttribute(p, range)
             end
         end
@@ -532,12 +556,18 @@ RunService.RenderStepped:Connect(function()
     setRange(tool)
     
     -- Arsenal / Game specific ReplicatedStorage mod
-    local repWeapons = ReplicatedStorage:FindFirstChild("Weapons")
-    if repWeapons then
-        for _, v in ipairs(repWeapons:GetDescendants()) do
-            for _, p in ipairs(props) do
-                if v.Name == p and (v:IsA('NumberValue') or v:IsA('IntValue')) then
-                    v.Value = range
+    local repFolders = {"Weapons", "Weapon", "Guns", "Gun", "Modules", "Config"}
+    for _, folderName in ipairs(repFolders) do
+        local repWeapons = ReplicatedStorage:FindFirstChild(folderName)
+        if repWeapons then
+            for _, v in ipairs(repWeapons:GetDescendants()) do
+                for _, p in ipairs(props) do
+                    if v.Name:lower() == p:lower() and (v:IsA('NumberValue') or v:IsA('IntValue')) then
+                        v.Value = range
+                    end
+                    if v:GetAttribute(p) ~= nil then
+                        v:SetAttribute(p, range)
+                    end
                 end
             end
         end
@@ -563,6 +593,33 @@ RunService.RenderStepped:Connect(function()
             end)
         end
     end
+
+    -- // DAS HOOD (85571964739472) EVERY METHOD
+    if game.PlaceId == 85571964739472 then
+        -- 1. Heavy GC scan (throttled to once every 3 seconds to prevent freeze)
+        if getgc and (tick() - lastGCSearch > 3) then
+            lastGCSearch = tick()
+            task.spawn(function()
+                pcall(function()
+                    for _, v in pairs(getgc(true)) do
+                        if type(v) == "table" then
+                            for _, p in ipairs(props) do
+                                -- Overwrite if the table has a numeric range property
+                                if rawget(v, p) and type(rawget(v, p)) == "number" then
+                                    rawset(v, p, range)
+                                end
+                                -- Also check lower case
+                                local lowerP = p:lower()
+                                if rawget(v, lowerP) and type(rawget(v, lowerP)) == "number" then
+                                    rawset(v, lowerP, range)
+                                end
+                            end
+                        end
+                    end
+                end)
+            end)
+        end
+    end
 end)
 
 -- Metamethod Hook for Range (Aggressive/Universal)
@@ -570,9 +627,17 @@ do
     local gmt = getrawmetatable(game)
     local oldIndex = gmt.__index
     setreadonly(gmt, false)
+    
+    local hookProps = {
+        ['range'] = true, ['maxrange'] = true, ['firerange'] = true, 
+        ['distance'] = true, ['maxdistance'] = true, ['bulletrange'] = true,
+        ['bulletdistance'] = true, ['shootdistance'] = true, ['rangemax'] = true,
+        ['max_range'] = true, ['weaponrange'] = true, ['gunrange'] = true
+    }
+
     gmt.__index = newcclosure(function(t, k)
         if not isShutdown and not checkcaller() and IR_C['Enabled'] then
-            if k == "Range" or k == "MaxRange" or k == "Distance" or k == "BulletRange" then
+            if type(k) == "string" and hookProps[string.lower(k)] then
                 return 9e9
             end
         end
@@ -1186,7 +1251,7 @@ do
 
     -- Find closest player within FOV (no checks — targets everyone)
     local function getClosestTarget()
-        if isChatFocused() then return nil end
+        if isChatFocused() or not isLocalPlayerAlive() then return nil end
         local fov        = SA_C['Fov']
         local fovEnabled = fov['Enabled']
         local selMode    = SA_C['Selection Mode'] or 'Mouse'
@@ -1468,6 +1533,7 @@ do
     grm.__index = newcclosure(function(self, key)
         if not isShutdown and not checkcaller() and self == Mouse and SA_C['Enabled'] then
             if key == 'Hit' or key == 'Target' then
+                if not isLocalPlayerAlive() then return oldIndex(self, key) end
                 local tgt = nil
                 if SA_C['Mode'] == 'Automatic' then
                     tgt = getClosestTarget()
@@ -1520,7 +1586,7 @@ do
     local lastAutoShoot = 0
     RunService.Heartbeat:Connect(function()
         if isShutdown or not SA_C['Auto Shoot'] or not SA_C['Auto Shoot']['Enabled'] then return end
-        if isHoldingKnife() or isChatFocused() then return end
+        if isHoldingKnife() or isChatFocused() or not isLocalPlayerAlive() then return end
         
         local now = tick()
         local delay = SA_C['Auto Shoot']['Delay'] or 0.05
@@ -1641,7 +1707,7 @@ end
     RunService.Heartbeat:Connect(function()
         if isShutdown or not TB_C or not TB_C['Enabled'] or not triggerbotEnabled then return end
         if not tbActive or not tbTarget then return end
-        if not LocalPlayer.Character then return end
+        if not LocalPlayer.Character or not isLocalPlayerAlive() then return end
         
         -- Check if mouse is hovering over the target
         local hit = Mouse.Target
